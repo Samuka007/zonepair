@@ -10,18 +10,20 @@ use anyhow::{Context, Result};
 use std::io;
 use std::path::Path;
 
-/// The four-step write used by state and journal/apply temp files: create
-/// temp 0600 → write all → file fsync → rename → dir fsync.
+/// The write used by state and journal/apply temp files: create temp 0600 →
+/// write all → rename. `rename` is the correctness boundary: a crash leaves
+/// either the old file or the new one, never a torn one.
+///
+/// No fsync. Everything under `.sync/` is rebuildable — a lost state commit
+/// falls back to the previous version, a lost journal record replays
+/// idempotently — so power-loss durability buys nothing here, while a
+/// directory fsync is not even expressible on Windows.
 pub(crate) fn write_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     let _ = std::fs::remove_file(tmp);
     let mut file = open_new(tmp, 0o600)?;
     use std::io::Write;
     file.write_all(bytes)?;
-    file.sync_all()?;
     std::fs::rename(tmp, target)?;
-    if let Some(dir) = target.parent() {
-        fsync_dir(dir)?;
-    }
     Ok(())
 }
 
@@ -47,11 +49,19 @@ pub(crate) fn write_zp_atomic(file: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-/// fsync a directory entry (rename durability needs the dir, not just data).
+/// Best-effort rename durability. Correctness never depends on it: every file
+/// under `.sync/` is rebuildable, and a lost rename simply replays. Unix gets
+/// the call; Windows cannot open a directory with `File::open` at all, so it
+/// is a no-op there.
 pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
-    std::fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .with_context(|| format!("fsync dir {}", dir.display()))
+    #[cfg(unix)]
+    {
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            eprintln!("warning: fsync dir {}: {e}", dir.display());
+        }
+    }
+    let _ = dir;
+    Ok(())
 }
 
 /// Create `path` fresh with the given unix mode (0600 records, 0700 dirs
